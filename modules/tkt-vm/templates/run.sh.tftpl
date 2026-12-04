@@ -1,0 +1,151 @@
+#!/bin/bash
+set -euo pipefail
+
+# tkt + Caddy bootstrap on Container-Optimized OS.
+# Idempotent: an existing data disk is never reformatted; every boot the
+# sslip.io hostname is re-derived from the current external IP and the
+# containers are (re)created, so an IP change heals itself.
+
+METADATA_BASE='http://metadata.google.internal/computeMetadata/v1'
+DATA_DISK=/dev/disk/by-id/google-${data_disk_name}
+MOUNT_POINT=/mnt/disks/tkt
+TKT_DATA_DIR=$MOUNT_POINT/tkt-data
+CADDY_DATA_DIR=$MOUNT_POINT/caddy
+CADDY_CONFIG_FILE=/var/lib/tkt/Caddyfile
+HOSTNAME_OVERRIDE='${hostname}'
+TKT_IMAGE='${tkt_image}'
+CADDY_IMAGE='${caddy_image}'
+
+# --- data disk -------------------------------------------------------------
+for _ in $(seq 1 30); do
+  [ -e "$DATA_DISK" ] && break
+  sleep 2
+done
+if [ ! -e "$DATA_DISK" ]; then
+  echo "tkt-bootstrap: data disk $DATA_DISK did not appear" >&2
+  exit 1
+fi
+
+# Format ONLY a disk proven blank (never reformat existing data).
+# blkid -p exit 0 means a signature was found; exit 2 means "nothing
+# identified", which a read error can also produce, so blankness is then
+# proven positively: the first MiB (partition tables and ext4/xfs/btrfs/LVM
+# superblocks) must read back as all zeros. A read error aborts the script
+# (set -e + pipefail). This check is the only protection: mkfs.ext4 only
+# asks before overwriting an existing signature when stdin is a tty, and
+# here it is not, so mkfs alone would format over existing data.
+BLKID_RC=0
+blkid -p "$DATA_DISK" > /dev/null 2>&1 || BLKID_RC=$?
+if [ "$BLKID_RC" -eq 2 ]; then
+  NONZERO_BYTES=$(head -c 1048576 "$DATA_DISK" | tr -d '\000' | wc -c)
+  if [ "$NONZERO_BYTES" -ne 0 ]; then
+    echo "tkt-bootstrap: $DATA_DISK has no known filesystem but is not blank; refusing to format" >&2
+    exit 1
+  fi
+  mkfs.ext4 -q "$DATA_DISK" < /dev/null
+elif [ "$BLKID_RC" -ne 0 ]; then
+  echo "tkt-bootstrap: blkid failed on $DATA_DISK (exit $BLKID_RC); refusing to format" >&2
+  exit 1
+fi
+
+# COS keeps /etc stateless, so the disk is mounted on every boot by this
+# script instead of through /etc/fstab.
+mkdir -p "$MOUNT_POINT"
+mountpoint -q "$MOUNT_POINT" || mount -t ext4 "$DATA_DISK" "$MOUNT_POINT"
+
+# tkt runs as UID 65532 inside the container (tkt docs/deployment.md), so the
+# host bind target must be writable by 65532.
+mkdir -p "$TKT_DATA_DIR" "$CADDY_DATA_DIR/data" "$CADDY_DATA_DIR/config"
+chown -R 65532:65532 "$TKT_DATA_DIR"
+
+# --- hostname --------------------------------------------------------------
+EXTERNAL_IP=
+for _ in $(seq 1 30); do
+  EXTERNAL_IP=$(curl -sf -H 'Metadata-Flavor: Google' "$METADATA_BASE/instance/network-interfaces/0/access-configs/0/external-ip") && [ -n "$EXTERNAL_IP" ] && break
+  sleep 2
+done
+if [ -z "$EXTERNAL_IP" ]; then
+  echo "tkt-bootstrap: could not read the external IP from the metadata server" >&2
+  exit 1
+fi
+
+if [ -n "$HOSTNAME_OVERRIDE" ]; then
+  CADDY_HOSTNAME=$HOSTNAME_OVERRIDE
+else
+  CADDY_HOSTNAME="tkt.$(printf %s "$EXTERNAL_IP" | tr . -).sslip.io"
+fi
+
+mkdir -p /var/lib/tkt
+printf '%s {\n  reverse_proxy tkt:8080\n}\n' "$CADDY_HOSTNAME" > "$CADDY_CONFIG_FILE"
+
+# --- containers ------------------------------------------------------------
+DOCKER_READY=no
+for _ in $(seq 1 30); do
+  docker info > /dev/null 2>&1 && DOCKER_READY=yes && break
+  sleep 2
+done
+if [ "$DOCKER_READY" != yes ]; then
+  echo "tkt-bootstrap: docker did not become ready" >&2
+  exit 1
+fi
+
+# Pull both images (bounded retries) BEFORE touching the running containers,
+# so a registry outage leaves the current stack up instead of removing it.
+# If every pull fails but the image is already cached locally (e.g. a reboot
+# during a registry outage), start from the cached copy instead of leaving the
+# stack down. Each pull is bounded by timeout (60 s, then SIGKILL after 10 s
+# more) so a hanging registry still reaches that fallback. Worst case per
+# image: 3 attempts x 70 s + 10+20 s backoff = 240 s, 480 s for both; with the
+# three 60 s sleep loops above (disk, IP, docker) that is 660 s, leaving 240 s
+# of TimeoutStartSec=900 for the curl/docker info calls, rm and run.
+pull_image() {
+  local attempt
+  for attempt in 1 2 3; do
+    timeout --kill-after=10 60 docker pull "$1" > /dev/null && return 0
+    echo "tkt-bootstrap: pull $1 failed (attempt $attempt/3)" >&2
+    if [ "$attempt" -lt 3 ]; then
+      sleep $((attempt * 10))
+    fi
+  done
+  if docker image inspect "$1" > /dev/null 2>&1; then
+    echo "tkt-bootstrap: WARNING: using cached $1 after failed pulls" >&2
+    return 0
+  fi
+  echo "tkt-bootstrap: $1 could not be pulled and is not cached" >&2
+  return 1
+}
+pull_image "$TKT_IMAGE"
+pull_image "$CADDY_IMAGE"
+
+docker network inspect tkt-net > /dev/null 2>&1 || docker network create tkt-net
+
+docker rm -f tkt 2> /dev/null || true
+docker rm -f caddy 2> /dev/null || true
+
+# tkt-boot.service is the single owner of container start: it mounts the data
+# disk first, then (re)creates both containers on every boot. Docker only
+# restarts a crashed container (on-failure), not a cleanly stopped one at
+# daemon start. If it does retry one at boot (unclean shutdown), --mount
+# (unlike -v) fails on the not-yet-mounted bind source instead of creating it
+# on the boot disk, so nothing ever writes data outside the data disk.
+#
+# tkt itself is NOT published to the host or the internet: only Caddy,
+# on the same docker network, talks to it. SIGTERM lets it stop cleanly.
+docker run -d --name tkt \
+  --restart on-failure \
+  --stop-signal SIGTERM \
+  --network tkt-net \
+  --mount "type=bind,source=$TKT_DATA_DIR,target=/data" \
+  "$TKT_IMAGE"
+
+# Caddy: the only container publishing host ports; its TLS state (certificates,
+# keys) and configs persist on the data disk so renews survive VM replacement.
+docker run -d --name caddy \
+  --restart on-failure \
+  --network tkt-net \
+  -p 80:80 -p 443:443 \
+  --mount "type=bind,source=$CADDY_CONFIG_FILE,target=/etc/caddy/Caddyfile,readonly" \
+  --mount "type=bind,source=$CADDY_DATA_DIR/data,target=/data" \
+  --mount "type=bind,source=$CADDY_DATA_DIR/config,target=/config" \
+  "$CADDY_IMAGE"
+# --- end of bootstrap -------------------------------------------------------

@@ -1,0 +1,40 @@
+#cloud-config
+# COS: format/mount the data disk on first boot, write the Caddyfile, then run
+# tkt (:8080, docker network only) and Caddy (host 80/443) via a systemd unit
+# so the stack also re-runs on every boot (ephemeral IP can change).
+write_files:
+  - path: /var/lib/tkt/run.sh
+    owner: root:root
+    permissions: '0755'
+    content: |
+            ${indent(12, run_script)}
+  - path: /etc/systemd/system/tkt-boot.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Run the tkt + Caddy container stack
+      Wants=network-online.target
+      After=network-online.target docker.service
+      Requires=docker.service
+      # Up to 5 attempts per hour; then the unit stays failed (visible in
+      # systemctl/journal) instead of looping forever.
+      StartLimitIntervalSec=3600
+      StartLimitBurst=5
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/bash /var/lib/tkt/run.sh
+      # run.sh worst case is 660 s of bounded waits/pulls (see its pull budget).
+      TimeoutStartSec=900
+      RemainAfterExit=yes
+      Restart=on-failure
+      RestartSec=30
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable tkt-boot.service
+  - systemctl start --no-block tkt-boot.service
