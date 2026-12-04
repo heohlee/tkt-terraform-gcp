@@ -1,0 +1,20 @@
+# Local terraform state — apply runs locally.
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+
+# Variable values with real identifiers; the documented example stays.
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+
+# Terraform crash logs
+crash.log
+crash.*.log
+
+# Provider hash versions (.terraform.lock.hcl) are intentionally committed —
+# no ignore entry for it.
+
+# Local planning notes, not part of the published project.
+odd/

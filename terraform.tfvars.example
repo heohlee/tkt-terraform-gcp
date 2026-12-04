@@ -1,0 +1,10 @@
+project_id = "your-gcp-project-id"
+
+# Optional overrides — defaults shown for comment-only lines.
+# name_prefix       = "tkt"             # prefix of every resource name
+# region            = "us-central1"   # us-central1, us-east1 or us-west1
+# zone              = "us-central1-a"
+# tkt_image_tag     = "v0.3.0"
+# hostname          = ""              # empty -> https://tkt.<dashed-ip>.sslip.io
+# data_disk_size_gb = 10              # 1 to 20 GB; boot disk is a fixed 10 GB
+# enable_snapshots  = false           # daily snapshots add snapshot storage cost
