@@ -1,6 +1,6 @@
 # tkt-terraform-gcp
 
-Terraform that deploys tkt, a small help desk
+Terraform that deploys [tkt](https://github.com/heohlee/tkt), a small help desk
 (`ghcr.io/heohlee/tkt`), to Google Cloud on a small Compute Engine `e2-micro`
 VM, served over HTTPS by Caddy with a Let's Encrypt certificate.
 
